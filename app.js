@@ -79,7 +79,29 @@
     async commits() { return this._log; },
     historyUrl() { return '#'; },
   };
-  const backend = DEV ? devBackend : githubBackend;
+  // Share-link mode (#api=https://NAME.workers.dev&key=SECRET): no login. A Cloudflare Worker holds the
+  // GitHub token; the long key in the link is what grants access, like an "anyone with the link" document.
+  const LINK = (() => {
+    const h = new URLSearchParams(location.hash.slice(1)), api = (h.get('api') || '').replace(/\/+$/, ''), key = h.get('key') || '';
+    const localOk = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(api); // local testing only
+    return (/^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.workers\.dev$/i.test(api) || localOk) && key.length >= 16 ? { api, key } : null;
+  })();
+  const linkBackend = {
+    async call(p, init = {}) {
+      const res = await fetch(LINK.api + p, { cache: 'no-store', ...init, headers: { 'X-Link-Key': LINK.key, ...(init.body ? { 'Content-Type': 'application/json' } : {}) } });
+      let body = null; try { body = await res.json(); } catch { /* empty */ }
+      if (!res.ok) throw new GitHubError(res.status, (body && body.message) || res.statusText);
+      return body;
+    },
+    async user() { return { login: S.name, avatar_url: '' }; },
+    async repoInfo() { return { permissions: { push: true } }; },
+    async load() { const j = await this.call('/data'); return { doc: JSON.parse(b64ToUtf8(j.content)), sha: j.sha }; },
+    async put(doc, sha, message) { const j = await this.call('/data', { method: 'PUT', body: JSON.stringify({ message, sha, name: S.name, content: utf8ToB64(JSON.stringify(doc, null, 1) + '\n') }) }); return { sha: j.sha }; },
+    async commits() { const l = await this.call('/commits'); return l.map(c => ({ commit: { message: String(c.message).replace(/\n\nEdited by [^\n]* via share link$/, ''), author: { name: c.name, date: c.date } }, author: {}, html_url: '' })); },
+    historyUrl() { return ''; },
+  };
+  const backend = DEV ? devBackend : LINK ? linkBackend : githubBackend;
+  const hashBase = () => (LINK ? `api=${encodeURIComponent(LINK.api)}&key=${encodeURIComponent(LINK.key)}` : `repo=${S.repo}`);
 
   // ---------- derived data ----------
   const D = () => S.doc;
@@ -240,6 +262,25 @@
       S.repo = r; S.token = t; start();
     });
   }
+  // Link mode: no login, just a display name so the history shows who changed what.
+  function nameView(changing = false) {
+    $('#root').innerHTML = `<div class="auth"><form class="auth-card" id="nameform">
+      <div class="brand"><span class="logo">${checkSvg()}</span>Bid work tracker</div>
+      <div><h1>${changing ? 'Change your name' : 'Welcome to the team tracker'}</h1><p class="mut" style="margin:6px 0 0">No login needed. Enter your name once; it is shown next to the changes you make. Anyone with this link can view and edit, so do not forward it outside the team.</p></div>
+      <label class="field">Your name<input type="text" name="name" value="${esc(S.name || '')}" maxlength="60" autocomplete="name" required></label>
+      <button class="btn primary" type="submit">Open the tracker</button></form></div>`;
+    const inp = $('#nameform input'); inp.focus();
+    $('#nameform').addEventListener('submit', e => {
+      e.preventDefault(); const n = inp.value.replace(/[<>\r\n]/g, '').trim().slice(0, 60);
+      if (!n) { inp.focus(); return; }
+      S.name = n; store.set('bwt.name', n, true); start();
+    });
+  }
+  function messageView(title, text) {
+    $('#root').innerHTML = `<div class="auth"><div class="auth-card"><div class="brand"><span class="logo">${checkSvg()}</span>Bid work tracker</div><h1>${esc(title)}</h1><p class="mut" style="margin:0">${esc(text)}</p><button class="btn" id="retry">Try again</button></div></div>`;
+    $('#retry').onclick = () => start();
+  }
+  const initials = n => String(n || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join('');
   function signOut() { store.del('bwt.token'); S.token = ''; S.doc = null; clearInterval(S.pollTimer); closeDrawer(); signInView(); }
 
   async function start() {
@@ -251,7 +292,7 @@
       const { doc, sha } = await backend.load();
       if (!doc || !Array.isArray(doc.tasks)) throw new Error('data/tracker.json has an unexpected format.');
       S.doc = doc; S.sha = sha;
-      if (!location.hash.includes('repo=') && !DEV) history.replaceState(null, '', `#repo=${S.repo}`);
+      if (!location.hash.includes('repo=') && !DEV && !LINK) history.replaceState(null, '', `#repo=${S.repo}`);
       const v = (location.hash.match(/view=(\w+)/) || [])[1]; if (v) S.view = v;
       render();
       clearInterval(S.pollTimer); S.pollTimer = setInterval(poll, POLL_MS);
@@ -259,6 +300,10 @@
       const msg = e.status === 401 ? 'GitHub did not accept this token. Check it has not expired.'
         : e.status === 404 ? `Cannot open ${S.repo}/${DATA_PATH}. Check the repository name and that your account has been added as a collaborator (and the token has the repo scope).`
           : e.status === 403 ? 'GitHub refused the request (rate limit or token permissions).' : `Could not load the tracker: ${e.message}`;
+      if (LINK) {
+        return messageView(e.status === 401 ? 'This link no longer works' : 'Could not load the tracker',
+          e.status === 401 ? 'The access key in this link is wrong or has been changed. Ask the tracker owner for the current link.' : `The tracker service did not respond (${e.message}). Check your connection and try again.`);
+      }
       if (!DEV) store.del('bwt.token');
       signInView(msg);
     }
@@ -285,9 +330,10 @@
         <span class="chip ${cd.cls}" title="${esc(p.deadlineNote || '')}">⏱ ${esc(cd.big)} to deadline</span>
         ${syncHtml()}
         ${S.canPush ? '<button class="btn primary" id="new-task" title="New task (N)">+ New task</button>' : ''}
-        <button class="btn ghost icon-btn" id="signout" title="Sign out ${esc(S.user ? S.user.login : '')}">${S.user && S.user.avatar_url ? `<img class="avatar" src="${esc(S.user.avatar_url)}" alt="">` : '⎋'}<span class="sr">Sign out</span></button>
+        ${LINK || DEV ? `<button class="btn ghost" id="signout" title="Change your name">${esc(S.name || (S.user && S.user.login) || '')}<span class="avatar initials">${esc(initials(S.name || (S.user && S.user.login)))}</span></button>`
+          : `<button class="btn ghost icon-btn" id="signout" title="Sign out ${esc(S.user ? S.user.login : '')}">${S.user && S.user.avatar_url ? `<img class="avatar" src="${esc(S.user.avatar_url)}" alt="">` : '⎋'}<span class="sr">Sign out</span></button>`}
       </div>
-      <nav class="tabs" aria-label="Views">${VIEWS.map(([k, l]) => `<a href="#repo=${esc(S.repo)}&view=${k}" data-view="${k}" ${S.view === k ? 'aria-current="page"' : ''}>${l}${k === 'decisions' ? `<span class="count">${decPending().length}</span>` : k === 'list' ? `<span class="count">${open}</span>` : ''}</a>`).join('')}</nav></header>
+      <nav class="tabs" aria-label="Views">${VIEWS.map(([k, l]) => `<a href="#${esc(hashBase())}&view=${k}" data-view="${k}" ${S.view === k ? 'aria-current="page"' : ''}>${l}${k === 'decisions' ? `<span class="count">${decPending().length}</span>` : k === 'list' ? `<span class="count">${open}</span>` : ''}</a>`).join('')}</nav></header>
       <main id="main">${({ overview: overviewView, board: boardView, list: listView, decisions: decisionsView, reference: referenceView, activity: activityView }[S.view] || overviewView)()}</main>`;
     if (S.view === 'overview') drawMetro();
     if (S.view === 'activity' && !S.commits) loadActivity();
@@ -332,7 +378,7 @@
         <div class="card"><div class="card-head"><h2>Needs attention</h2><span class="mut small">Blocked, overdue, or critical and due at the next checkpoint${nextCp ? ` (${esc(nextCp.short)})` : ''}</span></div>${attention.length ? attention.map(tline).join('') : '<p class="empty">Nothing needs attention right now.</p>'}</div>
         <div class="card"><div class="card-head"><h2>Workstreams</h2><span class="mut small">Done / total</span></div>${wsRows}</div>
       </div>
-      ${dec.length ? `<div class="card"><div class="card-head"><h2>Decisions pending</h2><a href="#repo=${esc(S.repo)}&view=decisions" data-view="decisions">Open decisions</a></div>${sortTasks(dec).slice(0, 6).map(tline).join('')}</div>` : ''}
+      ${dec.length ? `<div class="card"><div class="card-head"><h2>Decisions pending</h2><a href="#${esc(hashBase())}&view=decisions" data-view="decisions">Open decisions</a></div>${sortTasks(dec).slice(0, 6).map(tline).join('')}</div>` : ''}
     </section>`;
   }
   const kpi = (label, n, c, view, f) => `<button class="kpi ${c}" data-kpi='${esc(JSON.stringify({ view, f }))}'><b>${esc(n)}</b><span>${esc(label)}</span></button>`;
@@ -446,7 +492,7 @@
 
   function activityView() {
     const c = S.commits;
-    return `<div class="page-head"><div><h1>Activity</h1><p>Every save is a commit in the data repository. Latest 30 changes.</p></div><span class="spacer"></span><a class="btn" href="${esc(backend.historyUrl())}" target="_blank" rel="noopener">Full history on GitHub</a></div>
+    return `<div class="page-head"><div><h1>Activity</h1><p>Every save is a commit in the data repository. Latest 30 changes.</p></div><span class="spacer"></span>${backend.historyUrl() ? `<a class="btn" href="${esc(backend.historyUrl())}" target="_blank" rel="noopener">Full history on GitHub</a>` : ''}</div>
       <div class="card">${c === null ? '<p class="empty">Loading activity…</p>' : c.length ? c.map(x => {
         const a = x.author || {}, msg = (x.commit && x.commit.message) || '', when = x.commit && x.commit.author && x.commit.author.date;
         return `<div class="act">${a.avatar_url ? `<img src="${esc(a.avatar_url)}" alt="">` : '<span class="avatar"></span>'}<div><b>${esc(a.login || (x.commit && x.commit.author && x.commit.author.name) || 'Unknown')}</b><div class="msg">${esc(msg)}</div></div><a class="mut small" href="${/^https:\/\//.test(x.html_url || '') ? esc(x.html_url) : '#'}" target="_blank" rel="noopener" title="${esc(fmtDate(when))}">${esc(ago(when))}</a></div>`;
@@ -464,7 +510,7 @@
     const ta = (f, label, rows = 3, ph = '') => `<label class="field">${label}<textarea id="d-${f.replace('.', '-')}" data-f="${f}" rows="${rows}" placeholder="${esc(ph)}" ${ro}>${esc(getPath(t, f) || '')}</textarea></label>`;
     host.innerHTML = `<div class="scrim" data-close></div><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="d-title">
       <div class="drawer-head"><span class="dot" style="background:${color(w.color)}"></span><span class="tid">${esc(t.id)} · ${esc(w.name || t.ws)}</span><span class="spacer"></span>
-        <a class="btn ghost small" href="${esc(backend.historyUrl())}" target="_blank" rel="noopener">History</a><button class="btn ghost icon-btn" data-close aria-label="Close (Esc)">✕</button></div>
+        ${backend.historyUrl() ? `<a class="btn ghost small" href="${esc(backend.historyUrl())}" target="_blank" rel="noopener">History</a>` : ''}<button class="btn ghost icon-btn" data-close aria-label="Close (Esc)">✕</button></div>
       <div class="drawer-body">
         <input type="text" class="title-input" id="d-title" data-f="title" value="${esc(t.title)}" aria-label="Task title" ${ro}>
         <div><div class="section-label" style="margin-bottom:6px">Status</div><div class="seg" role="group" aria-label="Status">${D().statuses.map(s => `<button class="st-${cls(s)}" data-status="${esc(s)}" aria-pressed="${t.status === s}" ${ro}>${esc(s)}</button>`).join('')}</div></div>
@@ -497,7 +543,7 @@
   }
 
   // ---------- events ----------
-  function setView(v) { S.view = v; history.replaceState(null, '', `#repo=${S.repo}&view=${v}`); render(); window.scrollTo(0, 0); }
+  function setView(v) { S.view = v; history.replaceState(null, '', `#${hashBase()}&view=${v}`); render(); window.scrollTo(0, 0); }
   function newTask() {
     if (!S.canPush) return;
     const ws = S.f.ws !== 'all' ? S.f.ws : (D().workstreams[0] || {}).key;
@@ -523,7 +569,7 @@
     if (el.dataset.accept) { const t = D().tasks.find(x => x.id === el.dataset.accept); edit(t.id, 'decision.taken', `Accepted recommendation: ${t.decision.recommended}`); edit(t.id, 'status', 'Done'); render(); return; }
     if (el.dataset.decided) { const t = D().tasks.find(x => x.id === el.dataset.decided); if (!(t.decision.taken || '').trim()) { toast('Record the decision taken first.'); const ta = document.getElementById('dec-' + t.id); if (ta) ta.focus(); return; } edit(t.id, 'status', 'Done'); render(); return; }
     if (el.id === 'new-task') { newTask(); return; }
-    if (el.id === 'signout') { if (S.pending.size && !confirmLeave()) return; signOut(); return; }
+    if (el.id === 'signout') { if (S.pending.size && !confirmLeave()) return; if (LINK || DEV) { clearInterval(S.pollTimer); closeDrawer(); nameView(true); } else signOut(); return; }
     if (el.id === 'f-clear' || el.id === 'f-clear2') { S.f = { ...S.f, q: '', ws: 'all', owner: 'all', pri: 'all', open: true, crit: false, over: false }; saveFilters(); render(); return; }
     if (el.id === 'export-csv') { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + table(',')], { type: 'text/csv' })); a.download = 'bid-tasks.csv'; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); return; }
     if (el.id === 'copy-tsv') { navigator.clipboard.writeText(table('\t')).then(() => toast('Copied. Paste into Excel.'), () => toast('The browser blocked the copy.')); }
@@ -558,13 +604,15 @@
   window.addEventListener('beforeunload', e => { if (S.pending.size || S.saving) { e.preventDefault(); e.returnValue = ''; } });
   window.addEventListener('resize', () => { clearTimeout(S.zT); S.zT = setTimeout(() => S.view === 'overview' && drawMetro(), 120); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
-  window.addEventListener('hashchange', () => { const v = (location.hash.match(/view=(\w+)/) || [])[1]; if (S.doc && v && v !== S.view && VIEWS.some(x => x[0] === v)) { S.view = v; render(); } });
+  window.addEventListener('hashchange', () => { if (!LINK && /(^|[#&])key=/.test(location.hash)) { location.reload(); return; } const v = (location.hash.match(/view=(\w+)/) || [])[1]; if (S.doc && v && v !== S.view && VIEWS.some(x => x[0] === v)) { S.view = v; render(); } });
   setInterval(() => { if (S.doc && !S.openId && !/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '')) { const c = $('.chip'); if (c) c.textContent = `⏱ ${countdown().big} to deadline`; } }, 30000);
 
   // ---------- boot ----------
   S.repo = repoFromHash() || store.get('bwt.repo') || '';
   S.token = store.get('bwt.token') || '';
-  if (DEV) { S.repo = 'local/dev'; S.token = 'dev'; start(); }
+  S.name = store.get('bwt.name') || '';
+  if (DEV) { S.repo = 'local/dev'; S.token = 'dev'; S.name = S.name || 'Local developer'; start(); }
+  else if (LINK) { if (S.name) start(); else nameView(); }
   else if (S.repo && S.token) start();
   else signInView();
 })();

@@ -5,6 +5,11 @@ A small, dependency-free web app for tracking the remaining work on a bid as a t
 - **Live app:** https://dilnuka.github.io/bid-work-tracker/
 - Open it with the data repository in the link, e.g. `https://dilnuka.github.io/bid-work-tracker/#repo=OWNER/DATA-REPO`, then sign in with your own GitHub token.
 
+## Two ways to open it
+
+1. **Share link, no login** – `#api=https://NAME.workers.dev&key=SECRET`. A small Cloudflare Worker keeps the GitHub token as a secret and checks the key in the link; people only enter a display name, which is recorded with their changes. Anyone with the link can view and edit, so share it only inside the team. Changing the Worker's `LINK_KEY` cuts off old links.
+2. **GitHub sign-in** – `#repo=OWNER/DATA-REPO`, then each person signs in with their own GitHub token (below).
+
 ## How it works
 
 | | |
